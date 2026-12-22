@@ -1,0 +1,9 @@
+{
+  "$schema": "https://railway.com/railway.schema.json",
+  "build": {
+    "buildCommand": "pip install -r requirements.txt && playwright install chromium"
+  },
+  "deploy": {
+    "startCommand": "python3 server.py"
+  }
+}
