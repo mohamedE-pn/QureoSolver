@@ -94,46 +94,54 @@ def _run_localhost_run() -> None:
     threading.Thread(target=_accept_loop, daemon=True).start()
 
     # فتح جلسة shell لقراءة رابط النفق المطبوع من localhost.run
+    out = sys.__stdout__ or sys.stdout
     sess = transport.open_session()
     sess.get_pty()
     sess.invoke_shell()
-    print("✅ النفق متصل! انتظر ظهور الرابط بالأسفل (قد يستغرق 3-5 ثوانٍ):\n", flush=True)
+    out.write("✅ النفق متصل! انتظر ظهور الرابط بالأسفل (قد يستغرق 3-5 ثوانٍ):\n\n")
+    out.flush()
     try:
         while transport.is_active():
             if sess.recv_ready():
                 chunk = sess.recv(4096).decode("utf-8", "replace")
-                sys.stdout.write(chunk)
-                sys.stdout.flush()
+                out.write(chunk)
+                out.flush()
             time.sleep(0.2)
     except KeyboardInterrupt:
-        print("\n🛑 تم إيقاف النفق.")
+        out.write("\n🛑 تم إيقاف النفق.\n")
+        out.flush()
     finally:
         client.close()
 
 
 def _run_ngrok() -> None:
+    out = sys.__stdout__ or sys.stdout
     try:
         from pyngrok import ngrok
     except ImportError:
-        print("\n❌ مكتبة pyngrok غير مثبتة في Pydroid 3.")
-        print("👉 افتح القائمة الجانبية في Pydroid 3 -> Pip -> اكتب: pyngrok -> Install")
-        print("   ثم أعد تشغيل هذا الملف.")
+        out.write("\n❌ مكتبة pyngrok غير مثبتة في Pydroid 3.\n")
+        out.write("👉 افتح القائمة الجانبية في Pydroid 3 -> Pip -> اكتب: pyngrok -> Install\n")
+        out.write("   ثم أعد تشغيل هذا الملف.\n")
+        out.flush()
         return
 
     token = os.environ.get("NGROK_AUTHTOKEN", "").strip()
     if not token:
-        print("\n🔑 أدخل Ngrok Authtoken الخاص بك (من dashboard.ngrok.com):")
+        out.write("\n🔑 أدخل Ngrok Authtoken الخاص بك (من dashboard.ngrok.com):\n")
+        out.flush()
         token = input("Token: ").strip()
     if token:
         ngrok.set_auth_token(token)
 
-    print("🔗 جاري فتح النفق عبر ngrok...", flush=True)
+    out.write("🔗 جاري فتح النفق عبر ngrok...\n")
+    out.flush()
     tunnel = ngrok.connect(LOCAL_PORT, "http")
-    print("\n" + "=" * 55)
-    print("🌐 رابط الموقع العام (شاركه مع أي شخص):")
-    print(f"👉 {tunnel.public_url}")
-    print("=" * 55)
-    print("💡 اترك هذه الشاشة مفتوحة؛ لإيقاف السيرفر اضغط إغلاق أو Ctrl+C.\n")
+    out.write("\n" + "=" * 55 + "\n")
+    out.write("🌐 رابط الموقع العام (شاركه مع أي شخص):\n")
+    out.write(f"👉 {tunnel.public_url}\n")
+    out.write("=" * 55 + "\n")
+    out.write("💡 اترك هذه الشاشة مفتوحة؛ لإيقاف السيرفر اضغط إغلاق أو Ctrl+C.\n\n")
+    out.flush()
     try:
         while True:
             time.sleep(1)
@@ -145,20 +153,24 @@ def main() -> None:
     print("=" * 55)
     print("   📱 مشغّل QureoSolver + النفق من داخل Pydroid 3")
     print("=" * 55)
-    _start_local_server()
-    print(f"✅ السيرفر يعمل محلياً على: http://localhost:{LOCAL_PORT}\n")
     print("اختر طريقة النفق لفتح رابط عام:")
     print("  1) localhost.run (مجاني بدون حساب — يحتاج مكتبة paramiko)")
     print("  2) ngrok (يحتاج مكتبة pyngrok + توكن ngrok مجاني)")
     print("  3) تشغيل محلي فقط بدون نفق")
     choice = input("\nاكتب رقم الاختيار (1/2/3): ").strip() or "1"
 
+    _start_local_server()
+    out = sys.__stdout__ or sys.stdout
+    out.write(f"\n✅ السيرفر يعمل محلياً على: http://localhost:{LOCAL_PORT}\n\n")
+    out.flush()
+
     if choice == "1":
         _run_localhost_run()
     elif choice == "2":
         _run_ngrok()
     else:
-        print(f"\n📱 افتح المتصفح على: http://localhost:{LOCAL_PORT}")
+        out.write(f"📱 افتح المتصفح على: http://localhost:{LOCAL_PORT}\n")
+        out.flush()
         try:
             while True:
                 time.sleep(1)
