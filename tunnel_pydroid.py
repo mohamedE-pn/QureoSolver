@@ -56,27 +56,25 @@ def _pipe(chan, sock) -> None:
 
 
 def _run_localhost_run() -> None:
+    out = sys.__stdout__ or sys.stdout
     try:
         import paramiko
     except ImportError:
-        print("\n❌ مكتبة paramiko غير مثبتة في Pydroid 3.")
-        print("👉 افتح القائمة الجانبية في Pydroid 3 -> Pip -> اكتب: paramiko -> Install")
-        print("   ثم أعد تشغيل هذا الملف.")
+        out.write("\n❌ مكتبة paramiko غير مثبتة في Pydroid 3.\n")
+        out.write("👉 افتح القائمة الجانبية في Pydroid 3 -> Pip -> اكتب: paramiko -> Install\n")
+        out.write("   ثم أعد تشغيل هذا الملف.\n")
+        out.flush()
         return
 
-    print("🔗 جاري فتح النفق عبر localhost.run (بدون حساب)...", flush=True)
-    client = paramiko.SSHClient()
-    client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-    client.connect(
-        "localhost.run",
-        port=22,
-        username="nokey",
-        password="",
-        look_for_keys=False,
-        allow_agent=False,
-        timeout=20,
-    )
-    transport = client.get_transport()
+    out.write("🔗 جاري فتح النفق عبر localhost.run (بدون حساب)...\n")
+    out.flush()
+    raw_sock = socket.create_connection(("localhost.run", 22), timeout=20)
+    transport = paramiko.Transport(raw_sock)
+    transport.start_client(timeout=20)
+    try:
+        transport.auth_none("nokey")
+    except paramiko.BadAuthenticationType:
+        transport.auth_interactive("nokey", lambda title, instructions, prompt_list: ["" for _ in prompt_list])
     transport.request_port_forward("", 80)
 
     def _accept_loop() -> None:
@@ -94,7 +92,6 @@ def _run_localhost_run() -> None:
     threading.Thread(target=_accept_loop, daemon=True).start()
 
     # فتح جلسة shell لقراءة رابط النفق المطبوع من localhost.run
-    out = sys.__stdout__ or sys.stdout
     sess = transport.open_session()
     sess.get_pty()
     sess.invoke_shell()
@@ -111,7 +108,7 @@ def _run_localhost_run() -> None:
         out.write("\n🛑 تم إيقاف النفق.\n")
         out.flush()
     finally:
-        client.close()
+        transport.close()
 
 
 def _run_ngrok() -> None:
