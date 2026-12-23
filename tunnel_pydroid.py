@@ -55,27 +55,42 @@ def _pipe(chan, sock) -> None:
             pass
 
 
-def _run_localhost_run() -> None:
-    out = sys.__stdout__ or sys.stdout
-    try:
-        import paramiko
-    except ImportError:
-        out.write("\n❌ مكتبة paramiko غير مثبتة في Pydroid 3.\n")
-        out.write("👉 افتح القائمة الجانبية في Pydroid 3 -> Pip -> اكتب: paramiko -> Install\n")
-        out.write("   ثم أعد تشغيل هذا الملف.\n")
-        out.flush()
-        return
+def _ssh_tunnel(host: str, port: int, username: str, out) -> bool:
+    import paramiko
 
-    out.write("🔗 جاري فتح النفق عبر localhost.run (بدون حساب)...\n")
+    out.write(f"🔗 جاري الاتصال بـ {host}:{port}...\n")
     out.flush()
-    raw_sock = socket.create_connection(("localhost.run", 22), timeout=20)
-    transport = paramiko.Transport(raw_sock)
-    transport.start_client(timeout=20)
     try:
-        transport.auth_none("nokey")
-    except paramiko.BadAuthenticationType:
-        transport.auth_interactive("nokey", lambda title, instructions, prompt_list: ["" for _ in prompt_list])
-    transport.request_port_forward("", 80)
+        raw_sock = socket.create_connection((host, port), timeout=12)
+        raw_sock.settimeout(15)
+        transport = paramiko.Transport(raw_sock)
+        transport.banner_timeout = 15
+        transport.auth_timeout = 15
+        transport.start_client(timeout=15)
+    except Exception as exc:
+        out.write(f"⚠️ تعذّر الاتصال بـ {host}:{port} ({exc})\n")
+        out.flush()
+        return False
+
+    try:
+        try:
+            transport.auth_none(username)
+        except paramiko.BadAuthenticationType:
+            try:
+                transport.auth_password(username, "")
+            except paramiko.BadAuthenticationType:
+                transport.auth_interactive(
+                    username,
+                    lambda title, instructions, prompt_list: ["" for _ in prompt_list],
+                )
+        out.write("📡 جاري طلب رابط النفق...\n")
+        out.flush()
+        transport.request_port_forward("", 80)
+    except Exception as exc:
+        out.write(f"⚠️ تعذّر فتح النفق على {host}:{port} ({exc})\n")
+        out.flush()
+        transport.close()
+        return False
 
     def _accept_loop() -> None:
         while transport.is_active():
@@ -91,11 +106,10 @@ def _run_localhost_run() -> None:
 
     threading.Thread(target=_accept_loop, daemon=True).start()
 
-    # فتح جلسة shell لقراءة رابط النفق المطبوع من localhost.run
     sess = transport.open_session()
     sess.get_pty()
     sess.invoke_shell()
-    out.write("✅ النفق متصل! انتظر ظهور الرابط بالأسفل (قد يستغرق 3-5 ثوانٍ):\n\n")
+    out.write("✅ النفق متصل! انتظر ظهور الرابط بالأسفل (3-5 ثوانٍ):\n\n")
     out.flush()
     try:
         while transport.is_active():
@@ -109,6 +123,33 @@ def _run_localhost_run() -> None:
         out.flush()
     finally:
         transport.close()
+    return True
+
+
+def _run_localhost_run() -> None:
+    out = sys.__stdout__ or sys.stdout
+    try:
+        import paramiko  # noqa: F401
+    except ImportError:
+        out.write("\n❌ مكتبة paramiko غير مثبتة في Pydroid 3.\n")
+        out.write("👉 افتح القائمة الجانبية في Pydroid 3 -> Pip -> اكتب: paramiko -> Install\n")
+        out.write("   ثم أعد تشغيل هذا الملف.\n")
+        out.flush()
+        return
+
+    # 1) نحاول أولاً localhost.run (منفذ 22)
+    if _ssh_tunnel("localhost.run", 22, "nokey", out):
+        return
+
+    # 2) لو شبكة الموبايل حاجبة منفذ 22، نحول تلقائياً إلى Pinggy عبر منفذ 443
+    out.write("🔄 جاري المحاولة تلقائياً عبر Pinggy (منفذ 443 المناسب لبيانات الهاتف)...\n")
+    out.flush()
+    if _ssh_tunnel("a.pinggy.io", 443, "qr", out):
+        return
+
+    out.write("\n❌ تعذّر فتح النفق المجاني على شبكتك الحالية.\n")
+    out.write("💡 جرّب الاختيار (2) ngrok من القائمة (يعمل عبر HTTPS على أي شبكة).\n")
+    out.flush()
 
 
 def _run_ngrok() -> None:
