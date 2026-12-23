@@ -631,7 +631,264 @@ class QureoSolver:
     def complete_lecture(self, lid):
         self._req("PUT", f"/api/study/students/lectures/{lid}")
         r = self._req("PUT", f"/api/study/students/lectures/{lid}/complete")
-        return r.status == 200
+        return r.status in (200, 204, 400)
+
+    @staticmethod
+    def _talk_id(talk):
+        if not isinstance(talk, dict):
+            return ""
+        val = talk.get("id") or talk.get("talk_id") or talk.get("lecture_talk_id")
+        return str(val) if val is not None else ""
+
+    @staticmethod
+    def _talk_type(talk):
+        body = talk.get("body") if isinstance(talk.get("body"), dict) else {}
+        q = body.get("question") if isinstance(body.get("question"), dict) else {}
+        raw = (
+            talk.get("type")
+            or talk.get("kind")
+            or body.get("type")
+            or q.get("type")
+            or ""
+        )
+        return str(raw).strip().lower().replace("-", "_").replace(" ", "_")
+
+    @staticmethod
+    def _choice_value(choice):
+        if isinstance(choice, (str, int)):
+            return str(choice)
+        if not isinstance(choice, dict):
+            return None
+        for container in (choice, choice.get("choice"), choice.get("option")):
+            if isinstance(container, dict):
+                for k in ("value", "id", "choice_id", "option_id"):
+                    v = container.get(k)
+                    if v is not None and str(v) != "":
+                        return str(v)
+        return None
+
+    @staticmethod
+    def _is_choice_correct(choice):
+        if not isinstance(choice, dict):
+            return False
+        for container in (choice, choice.get("choice")):
+            if isinstance(container, dict):
+                if any(container.get(k) is True for k in ("correct", "is_correct", "answer_correct")):
+                    return True
+                if any(container.get(k) is False for k in ("correct", "is_correct", "answer_correct")):
+                    return False
+                after = container.get("after_talks")
+                if isinstance(after, list):
+                    for row in after:
+                        if not isinstance(row, dict):
+                            continue
+                        b = row.get("body") if isinstance(row.get("body"), dict) else {}
+                        msg = " ".join(
+                            str(x or "")
+                            for x in (b.get("serif"), b.get("text"), b.get("content"), row.get("text"), row.get("message"))
+                        ).lower()
+                        if not msg:
+                            continue
+                        if any(neg in msg for neg in ("ليس صحيح", "مش صحيح", "غير صحيح", "خاطئ", "خطأ", "حاول مرة", "not correct", "incorrect", "wrong", "try again")):
+                            continue
+                        if any(pos in msg for pos in ("صحيح", "أحسنت", "ممتاز", "رائع", "بالضبط", "correct", "right", "great", "excellent", "well done")):
+                            return True
+        return False
+
+    @staticmethod
+    def _talk_stored_ok(row):
+        if not isinstance(row, dict):
+            return False
+        if row.get("correct") is False or row.get("is_correct") is False:
+            return False
+        val = row.get("value") if row.get("value") is not None else (row.get("answer") if row.get("answer") is not None else row.get("response"))
+        if val is None or val == "" or val == {}:
+            return False
+        return True
+
+    def _build_talk_payload(self, talk):
+        """يبني حمولة الحل التفاعلي داخل المحاضرة من بيانات المحاضرة نفسها."""
+        ttype = self._talk_type(talk)
+        if ttype in (
+            "teacher", "text", "message", "title", "summary",
+            "video", "image", "serif", "explanation", "header",
+            "divider", "content", "",
+        ):
+            return None, False
+
+        body = talk.get("body") if isinstance(talk.get("body"), dict) else {}
+        codes = body.get("codes") if isinstance(body.get("codes"), list) else []
+        choices = body.get("choices") or talk.get("choices") or []
+        if not isinstance(choices, list):
+            choices = []
+
+        # تحديد لغة الكود (python أو javascript)
+        lang = ""
+        for c in codes:
+            if isinstance(c, dict) and (c.get("lang") or c.get("language")):
+                lang = str(c.get("lang") or c.get("language")).lower()
+                break
+        if not lang:
+            lang = str(body.get("lang") or body.get("language") or "").lower()
+        if not lang:
+            lang = "python" if "python" in str(self._course_code or self.current_course).lower() else "javascript"
+
+        if ttype in ("choice_survey", "survey"):
+            for ch in choices:
+                val = self._choice_value(ch)
+                if val is not None:
+                    return {"value": {"choice_question": {"value": val}}}, True
+            return None, True
+
+        if ttype in ("choice_question", "choice") or (choices and not codes):
+            for ch in choices:
+                if self._is_choice_correct(ch):
+                    val = self._choice_value(ch)
+                    if val is not None:
+                        return {"value": {"choice_question": {"value": val}}}, True
+            # لو مفيش علامة صريحة على الخيار الصحيح نُرجع قائمة الخيارات لتجربتها
+            vals = [self._choice_value(ch) for ch in choices]
+            vals = [v for v in vals if v is not None]
+            return ({"_probe_choices": vals} if vals else None), True
+
+        # التحقق من وجود placeholders (try_partial)
+        placeholders = []
+        for c in codes:
+            if isinstance(c, dict) and isinstance(c.get("placeholders"), list) and c["placeholders"]:
+                placeholders = c["placeholders"]
+                break
+        if not placeholders and isinstance(body.get("placeholders"), list):
+            placeholders = body["placeholders"]
+
+        if ttype == "try_partial" or placeholders:
+            answers = []
+            for p in placeholders:
+                if not isinstance(p, dict):
+                    continue
+                name = str(p.get("name") or "").strip()
+                code = str(p.get("model_answer") or p.get("alternative_code") or "").strip()
+                if name and code:
+                    answers.append({"name": name, "code": code})
+            if answers:
+                return {"value": {"try_partial": {"lang": lang, "answers": answers}}}, True
+            return None, True
+
+        if ttype == "try_demo":
+            return {"value": {"try_demo": {"answer": "", "lang": lang}}}, True
+
+        if ttype == "puzzle":
+            ans = body.get("model_answer") or body.get("answer") or talk.get("model_answer")
+            if ans is not None and str(ans) != "":
+                return {"value": {"puzzle": {"answer": str(ans)}}}, True
+            for c in codes:
+                if isinstance(c, dict) and c.get("model_answer"):
+                    return {"value": {"try": {"lang": lang, "answer": str(c["model_answer"])}}}, True
+            return None, True
+
+        if ttype in ("try", "try_large", "description", "code", "code_editor") or codes:
+            ans = None
+            for c in codes:
+                if isinstance(c, dict) and c.get("editable") is True and c.get("model_answer"):
+                    ans = str(c["model_answer"])
+                    break
+            if not ans:
+                for c in codes:
+                    if isinstance(c, dict) and c.get("model_answer"):
+                        ans = str(c["model_answer"])
+                        break
+            if not ans:
+                ans = body.get("model_answer") or body.get("answer_code") or talk.get("model_answer")
+            if ans is not None and str(ans).strip() != "":
+                return {"value": {"try": {"lang": lang, "answer": str(ans)}}}, True
+            return None, True
+
+        return None, False
+
+    def _solve_lecture_talks(self, lid):
+        """يحل التمارين والأسئلة التفاعلية داخل المحاضرة ويتحقق من حفظها فعليًا."""
+        lecture_data = self.api_get_json(f"/api/study/lectures/{lid}", None)
+        if not isinstance(lecture_data, dict):
+            return {"required": 0, "submitted": 0, "already": 0}
+        talks = (
+            lecture_data.get("talks")
+            or (lecture_data.get("lecture") or {}).get("talks")
+            or (lecture_data.get("data") or {}).get("talks")
+        )
+        if not isinstance(talks, list) or not talks:
+            return {"required": 0, "submitted": 0, "already": 0}
+
+        student_data = self.api_get_json(f"/api/study/students/lectures/{lid}", {}) or {}
+        raw_rows = (
+            student_data.get("talks")
+            or (student_data.get("lecture") or {}).get("talks")
+            or (student_data.get("data") or {}).get("talks")
+            or []
+        )
+        stored_map = {}
+        if isinstance(raw_rows, list):
+            for row in raw_rows:
+                tid = self._talk_id(row)
+                if tid:
+                    stored_map[tid] = row
+        elif isinstance(raw_rows, dict):
+            for tid, row in raw_rows.items():
+                stored_map[str(tid)] = row if isinstance(row, dict) else {"value": row}
+
+        required = 0
+        submitted = 0
+        already = 0
+
+        for talk in talks:
+            if stop_requested():
+                raise RuntimeError("تم إيقاف التشغيل بواسطة المستخدم")
+            tid = self._talk_id(talk)
+            payload, is_req = self._build_talk_payload(talk)
+            if not is_req or not tid:
+                continue
+            required += 1
+
+            if self._talk_stored_ok(stored_map.get(tid)):
+                already += 1
+                continue
+
+            if not payload:
+                continue
+
+            if "_probe_choices" in payload:
+                for val in payload["_probe_choices"]:
+                    r = self._req("PUT", f"/api/study/students/lecture-talks/{tid}", {"value": {"choice_question": {"value": val}}})
+                    if r.status in (200, 201, 204):
+                        try:
+                            rj = r.json()
+                            if isinstance(rj, dict) and (rj.get("correct") is False or (rj.get("result") or {}).get("correct") is False):
+                                continue
+                        except Exception:
+                            pass
+                        submitted += 1
+                        break
+                continue
+
+            r = self._req("PUT", f"/api/study/students/lecture-talks/{tid}", payload)
+            if r.status in (200, 201, 204):
+                submitted += 1
+            elif r.status in (400, 422) and "choice_question" in (payload.get("value") or {}):
+                # بعض أسئلة الاستطلاع تستخدم choice_survey بدل choice_question
+                ttype = self._talk_type(talk)
+                alt = {"value": {ttype: payload["value"]["choice_question"]}}
+                r2 = self._req("PUT", f"/api/study/students/lecture-talks/{tid}", alt)
+                if r2.status in (200, 201, 204):
+                    submitted += 1
+
+        if submitted:
+            # التحقق الفعلي من تخزين التمارين في المنصة
+            verify_data = self.api_get_json(f"/api/study/students/lectures/{lid}", {}) or {}
+            v_rows = verify_data.get("talks") or (verify_data.get("data") or {}).get("talks") or []
+            if isinstance(v_rows, list):
+                v_ids = {self._talk_id(row) for row in v_rows if self._talk_id(row)}
+                if not v_ids:
+                    print(f"      ⚠️ لم يُسجَّل أي تمرين للمحاضرة {lid} بعد الإرسال", flush=True)
+
+        return {"required": required, "submitted": submitted, "already": already}
 
     def complete_chapter_lectures(self, cid, chapter=None, progress=None):
         if progress is None:
@@ -642,23 +899,57 @@ class QureoSolver:
             chapter = self.api_get_json(f"/api/study/chapters/{cid}", {}) or {}
             if isinstance(chapter, dict) and isinstance(chapter.get("data"), dict):
                 chapter = chapter["data"]
+        lectures = chapter.get("lectures", []) or []
+        if not lectures:
+            return True
+
         done = {p.get("lecture_id") for p in progress if p.get("completed_at")}
-        todo = [lec for lec in chapter.get("lectures", []) if lec["id"] not in done]
-        if not todo:
-            return
-        # المحاضرات لها ترتيب إجباري على السيرفر: start ثم complete لكل واحدة بالتتابع
-        for lec in todo:
+        all_ok = True
+
+        # المحاضرات لها ترتيب إجباري على السيرفر: start ثم حل التمارين ثم complete بالتتابع
+        for lec in lectures:
             if stop_requested():
                 raise RuntimeError("تم إيقاف التشغيل بواسطة المستخدم")
-            self._req("PUT", f"/api/study/students/lectures/{lec['id']}", {})
-            r = self._req("PUT", f"/api/study/students/lectures/{lec['id']}/complete", {})
+            lid = lec["id"]
+            already_done = lid in done
+
+            # حتى لو المحاضرة مكتملة مسبقًا، نتحقق أن تمارينها التفاعلية غير فارغة
+            if not already_done:
+                self._req("PUT", f"/api/study/students/lectures/{lid}", {})
+
+            talk_stats = self._solve_lecture_talks(lid)
+
+            if already_done and talk_stats["submitted"] == 0:
+                continue
+
+            r = self._req("PUT", f"/api/study/students/lectures/{lid}/complete", {})
+            if r.status == 404:
+                # 404 يعني المحاضرة لم تتفعّل بعد على السيرفر — نعيد التهيئة ونحاول مرة أخرى
+                time.sleep(0.3)
+                self._req("PUT", f"/api/study/students/lectures/{lid}", {})
+                r = self._req("PUT", f"/api/study/students/lectures/{lid}/complete", {})
+
+            extra = f" (تمارين: +{talk_stats['submitted']})" if talk_stats["submitted"] else ""
             if r.status in (200, 204):
-                print(f"   📗 محاضرة {lec.get('seq')}: {lec.get('title', '')} — تم", flush=True)
-            elif r.status in (400, 404):
-                # المحاضرة مُكتملة مسبقًا في المنصة ولا تحتاج إعادة
-                pass
+                print(f"   📗 محاضرة {lec.get('seq')}: {lec.get('title', '')} — تم{extra}", flush=True)
+            elif r.status == 400:
+                # 400 تعني المحاضرة مكتملة مسبقًا في المنصة
+                if talk_stats["submitted"]:
+                    print(f"   📗 محاضرة {lec.get('seq')}: تحديث تمارين المحاضرة{extra}", flush=True)
             else:
-                print(f"   ⚠️ تعذّر إكمال المحاضرة {lec['id']} ({r.status})", flush=True)
+                all_ok = False
+                print(f"   ⚠️ تعذّر إكمال المحاضرة {lid} ({r.status})", flush=True)
+
+        # تحقق فعلي من أن جميع محاضرات الفصل سجلت completed_at
+        verify_prog = self.api_get_json(f"/api/study/students/chapters/{cid}/lectures", []) or []
+        if isinstance(verify_prog, dict):
+            verify_prog = verify_prog.get("data") or []
+        done_after = {p.get("lecture_id") for p in verify_prog if p.get("completed_at")}
+        missing = [lec["id"] for lec in lectures if lec["id"] not in done_after]
+        if missing:
+            all_ok = False
+            print(f"   ⚠️ محاضرات لم تُكمل بعد التحقق في الفصل {cid}: {missing}", flush=True)
+        return all_ok
 
     # ------------------------------------------------------------------ tests
     def _start_test(self, cid):
@@ -673,14 +964,40 @@ class QureoSolver:
         return "test-questions" if test_type == "test" else "review-questions"
 
     @staticmethod
+    def _extract_inline_answer(resp_json, is_choice):
+        if not isinstance(resp_json, dict):
+            return None
+        res = resp_json.get("result") if isinstance(resp_json.get("result"), dict) else resp_json
+        if not isinstance(res, dict):
+            return None
+        if is_choice:
+            for c in (res.get("choices") or []):
+                if isinstance(c, dict) and c.get("correct"):
+                    cid = (c.get("choice") or {}).get("id") or c.get("id")
+                    if cid is not None:
+                        return ("choice", cid)
+            return None
+        ans = res.get("model_answer")
+        if ans is not None and str(ans) != "":
+            return ("description", ans)
+        return None
+
+    @staticmethod
     def _extract_key(result):
         key = {}
-        for cr in (result or {}).get("choice_results", []) or []:
+        if not isinstance(result, dict):
+            return key
+        for cr in result.get("choice_results", []) or []:
             qid = cr.get("question_id")
-            correct = [c["choice"]["id"] for c in (cr.get("choices") or []) if c.get("correct")]
+            correct = [
+                (c.get("choice") or {}).get("id") or c.get("id")
+                for c in (cr.get("choices") or [])
+                if isinstance(c, dict) and c.get("correct")
+            ]
+            correct = [x for x in correct if x is not None]
             if qid and correct:
                 key[qid] = ("choice", correct[0])
-        for dr in (result or {}).get("description_results", []) or []:
+        for dr in result.get("description_results", []) or []:
             qid = dr.get("question_id")
             if qid and dr.get("model_answer") is not None:
                 key[qid] = ("description", dr["model_answer"])
@@ -778,13 +1095,13 @@ class QureoSolver:
     def _submit_attempt(self, cid, questions, base, result_path, key):
         """يبدأ محاولة جديدة ويرسل الإجابات بالترتيب (السيرفر يشترط ترتيب الأسئلة).
 
-        مهم جدًا: لازم نوع الإجابة المحفوظة يطابق نوع السؤال الحالي. لو الأنواع
-        متبدّلة (بنك قديم) السيرفر يرفض الإجابة بخطأ 400، وبكده المحاولة كلها
-        تتعطّل ومش بنتعلّم الإجابات الصح. فلو النوع مش مطابق نستخدم إجابة افتراضية
-        صحيحة الشكل عشان المحاولة تكتمل والنتيجة ترجّع الإجابات الصح.
+        يدعم التبديل التلقائي بين review-questions و test-questions عند 404،
+        ويستخرج الإجابة الصحيحة من رد السؤال الفردي أو من نتيجة الاختبار.
         """
         self._start_test(cid)
-        for item in questions:
+        inline_key = {}
+        active_base = base
+        for idx, item in enumerate(questions):
             qid = item["question"]["id"]
             choices = item.get("choices")
             stored = key.get(qid)
@@ -794,16 +1111,47 @@ class QureoSolver:
                     val = stored[1]
                 else:
                     val = choices[0]["id"]
-                self._answer_q(base, qid, "choice", {"choice_id": val})
+                r = self._answer_q(active_base, qid, "choice", {"choice_id": val})
+                if r.status == 404 and idx == 0:
+                    alt = "test-questions" if active_base == "review-questions" else "review-questions"
+                    r2 = self._answer_q(alt, qid, "choice", {"choice_id": val})
+                    if r2.status != 404:
+                        active_base = alt
+                        r = r2
             else:
                 if stored and stored[0] == "description":
                     val = stored[1]
                 else:
-                    val = "print(1)"
-                self._answer_q(base, qid, "description", {"answer_code": val})
-        result = self.api_get_json(result_path, {}) or {}
+                    descs = item.get("descriptions") or []
+                    starter = next((d.get("code") for d in descs if isinstance(d, dict) and str(d.get("code") or "").strip()), None)
+                    val = starter or "dummy"
+                r = self._answer_q(active_base, qid, "description", {"answer_code": val})
+                if r.status == 404 and idx == 0:
+                    alt = "test-questions" if active_base == "review-questions" else "review-questions"
+                    r2 = self._answer_q(alt, qid, "description", {"answer_code": val})
+                    if r2.status != 404:
+                        active_base = alt
+                        r = r2
+                if r.status == 422 and val != "dummy":
+                    r = self._answer_q(active_base, qid, "description", {"answer_code": "dummy"})
+
+            if r.status in (200, 201, 204):
+                try:
+                    rj = r.json()
+                    extracted = self._extract_inline_answer(rj, bool(choices))
+                    if extracted:
+                        inline_key[qid] = extracted
+                except Exception:
+                    pass
+
+        result = self.api_get_json(result_path, None)
+        if not isinstance(result, dict):
+            alt_result = self._result_path(cid, "test" if "review" in result_path else "review")
+            result = self.api_get_json(alt_result, {}) or {}
         if isinstance(result.get("result"), dict):
             result = result["result"]
+        if inline_key:
+            key.update(inline_key)
         return result
 
     def solve_test(self, cid, test_type="review"):
@@ -832,7 +1180,7 @@ class QureoSolver:
             print(f"      🔁 محاولة 1: {last_correct}/{total}", flush=True)
 
         attempt = 1
-        while last_correct < total and attempt < 3:
+        while last_correct < total and attempt < 5:
             attempt += 1
             time.sleep(0.3)
             result = self._submit_attempt(cid, questions, base, result_path, key)
@@ -864,7 +1212,7 @@ class QureoSolver:
         state = {"done": 0, "solved": []}
 
         def do_chapter(ch):
-            """يجهّز فصل واحد (محاضراته بالترتيب ثم اختباره) — تسلسليًا بالترتيب."""
+            """يجهّز فصل واحد: يتحقق دائمًا من المحاضرات وتمارينها، ثم الاختبار."""
             cid, name = ch["id"], ch.get("name", "")
             qcount, test_type = ch.get("question_count", 0), ch.get("test_type", "review")
             print(
@@ -872,14 +1220,17 @@ class QureoSolver:
                 f"أسئلة: {qcount} [{test_type}]",
                 flush=True,
             )
-            if qcount and pmap.get(cid, {}).get("best_correct_count", 0) >= qcount:
-                print("   ✅ مُكتمل بالفعل — تخطّي", flush=True)
+            test_done = bool(qcount and pmap.get(cid, {}).get("best_correct_count", 0) >= qcount)
+            # مهم: لا نتخطّى المحاضرات حتى لو الاختبار مُكتمل؛ لازم نتأكد إن الدروس مش فاضية
+            self.complete_chapter_lectures(cid, None, None)
+
+            if test_done:
+                print("   ✅ الاختبار مُكتمل بالفعل — تخطّي", flush=True)
                 row = (name, qcount, qcount)
             else:
-                # لو البنك لا يغطّي الفصل وعنده محاولة سابقة، نستخرج إجاباته (طلب أو اثنان فقط)
                 if not self._bank_covers(ch) and pmap.get(cid, {}).get("best_correct_count", 0) > 0:
                     self._harvest_chapter(cid)
-                row = self._solve_chapter(ch, None, None)
+                row = self._solve_chapter(ch, None, None, skip_lectures=True)
             with self._bank_lock:
                 state["done"] += 1
                 emit_progress(self.current_course, state["done"], total_ch, name)
@@ -892,15 +1243,72 @@ class QureoSolver:
         # وكل محاضرة لازم تتعمل بالترتيب كمان — فالحل لازم يكون تسلسليًا بالترتيب.
         for ch in chapters:
             do_chapter(ch)
+
+        # جولة التحقق النهائية: إعادة فحص كل الفصول والمحاضرات للتأكد من عدم ترك أي درس ناقص
+        self._verify_course_completion(section_id, chapters)
         return state["solved"]
 
-    def _solve_chapter(self, ch, chapter_details, lecture_progress):
+    def _verify_course_completion(self, section_id, chapters):
+        """يعيد فحص جميع الفصول والمحاضرات بعد الحل للتأكد من اكتمالها فعليًا."""
+        if stop_requested():
+            return
+        print("🔍 جاري التحقق النهائي من حل الدروس والاختبارات...", flush=True)
+        progress = self.api_get_json(
+            f"/api/study/students/sections/{section_id}/chapters", []
+        ) or []
+        pmap = {p.get("chapter_id"): p for p in progress}
+        fixed = 0
+        incomplete_tests = 0
+
+        for ch in chapters:
+            if stop_requested():
+                break
+            cid = ch["id"]
+            name = ch.get("name", "")
+            qcount = ch.get("question_count", 0)
+            test_type = ch.get("test_type", "review")
+
+            ch_detail = self.api_get_json(f"/api/study/chapters/{cid}", {}) or {}
+            if isinstance(ch_detail, dict) and isinstance(ch_detail.get("data"), dict):
+                ch_detail = ch_detail["data"]
+            lectures = ch_detail.get("lectures", []) or []
+
+            if lectures:
+                lec_prog = self.api_get_json(f"/api/study/students/chapters/{cid}/lectures", []) or []
+                if isinstance(lec_prog, dict):
+                    lec_prog = lec_prog.get("data") or []
+                done_ids = {p.get("lecture_id") for p in lec_prog if p.get("completed_at")}
+                if any(lec["id"] not in done_ids for lec in lectures):
+                    print(f"   🔄 إعادة إكمال محاضرات ناقصة في: {name} ({cid})", flush=True)
+                    self.complete_chapter_lectures(cid, ch_detail, lec_prog)
+                    fixed += 1
+
+            best = pmap.get(cid, {}).get("best_correct_count", 0)
+            if qcount and best < qcount:
+                print(f"   🔄 إعادة محاولة اختبار غير مكتمل ({best}/{qcount}): {name}", flush=True)
+                res = self.solve_test(cid, test_type)
+                if res.get("perfect"):
+                    fixed += 1
+                else:
+                    incomplete_tests += 1
+
+        if fixed or incomplete_tests:
+            print(
+                f"🔍 نتيجة التحقق: تم إصلاح {fixed} بند"
+                + (f"، اختبارات ما زالت ناقصة: {incomplete_tests}" if incomplete_tests else " — الكل مكتمل!"),
+                flush=True,
+            )
+        else:
+            print("🔍 نتيجة التحقق: جميع الدروس والاختبارات مكتملة 100%.", flush=True)
+
+    def _solve_chapter(self, ch, chapter_details, lecture_progress, skip_lectures=False):
         """يكمل محاضرات فصل واحد ثم يحل اختباره."""
         if stop_requested():
             raise RuntimeError("تم إيقاف التشغيل بواسطة المستخدم")
         cid, name = ch["id"], ch.get("name", "")
         qcount, test_type = ch.get("question_count", 0), ch.get("test_type", "review")
-        self.complete_chapter_lectures(cid, chapter_details, lecture_progress)
+        if not skip_lectures:
+            self.complete_chapter_lectures(cid, chapter_details, lecture_progress)
         if qcount:
             res = self.solve_test(cid, test_type)
             if res.get("ok"):
