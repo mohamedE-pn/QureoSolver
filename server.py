@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 import sys
 import threading
 import time
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
@@ -33,13 +35,14 @@ MAX_LOG_LINES = 800
 MAX_REQUEST_BYTES = 64 * 1024
 DEFAULT_CONCURRENCY = 4
 SUPPORTED_MODES = frozenset({"spx", "qureo", "qureo2"})
+SESSION_COOKIE = "qs_sid"
+SESSION_TTL = 24 * 3600
 QUREO_BANK_PATH = os.path.join(APP_DIR, "qureo_answers.json")
 PORTAL_LOGIN = "https://me-portal.qureo.education/oauth2/password-login"
 PORTAL_USERINFO = "https://me-portal.qureo.education/oauth2/userinfo"
 
 _state_lock = threading.RLock()
-_stop_all = threading.Event()
-_accounts: list[dict] = []
+_sessions: dict[str, dict] = {}
 _thread_context = threading.local()
 
 _concurrency_condition = threading.Condition()
@@ -54,6 +57,55 @@ _qureo_installed = False
 _import_lock = threading.RLock()
 _spx_bank_lock = threading.Lock()
 _qureo_answers_lock = threading.RLock()
+
+
+# ---------------------------------------------------------------------------
+# إدارة الجلسات الخاصة بكل مستخدم (Per-User Sessions)
+
+
+def _prune_idle_sessions() -> None:
+    now = time.time()
+    with _state_lock:
+        stale = [
+            sid
+            for sid, sess in _sessions.items()
+            if (now - sess["last_seen"] > SESSION_TTL)
+            and all(not acc["running"] for acc in sess["accounts"])
+        ]
+        for sid in stale:
+            _sessions.pop(sid, None)
+
+
+def _get_session(cookie_header: str | None) -> tuple[dict, bool]:
+    """يعيد الجلسة الخاصة بالمستخدم الحالي من الكوكي أو ينشئ جلسة جديدة معزولة."""
+    sid = ""
+    if cookie_header:
+        try:
+            jar = SimpleCookie()
+            jar.load(cookie_header)
+            if SESSION_COOKIE in jar:
+                sid = str(jar[SESSION_COOKIE].value or "").strip()
+        except Exception:
+            sid = ""
+
+    with _state_lock:
+        if sid and sid in _sessions:
+            sess = _sessions[sid]
+            sess["last_seen"] = time.time()
+            return sess, False
+
+        new_sid = secrets.token_urlsafe(24)
+        sess = {
+            "id": new_sid,
+            "accounts": [],
+            "stop_all": threading.Event(),
+            "last_seen": time.time(),
+        }
+        _sessions[new_sid] = sess
+
+    if len(_sessions) > 64:
+        _prune_idle_sessions()
+    return sess, True
 
 
 # ---------------------------------------------------------------------------
@@ -75,25 +127,27 @@ def _set_concurrency(value: object) -> int:
 
 
 def _is_stopped(account: dict | None = None) -> bool:
-    if _stop_all.is_set():
-        return True
     if account is None:
         account = getattr(_thread_context, "account", None)
-    stop_event = account.get("_stop_event") if account else None
-    return bool(stop_event and stop_event.is_set())
+    if not account:
+        return False
+    sess_stop = account.get("_session_stop")
+    stop_event = account.get("_stop_event")
+    return bool((sess_stop and sess_stop.is_set()) or (stop_event and stop_event.is_set()))
 
 
 def _acquire_worker_slot(account: dict) -> bool:
     global _active_workers
     stop_event = account.get("_stop_event")
+    sess_stop = account.get("_session_stop")
 
     with _concurrency_condition:
         while _active_workers >= _current_concurrency:
-            if _stop_all.is_set() or (stop_event and stop_event.is_set()):
+            if (sess_stop and sess_stop.is_set()) or (stop_event and stop_event.is_set()):
                 return False
             _concurrency_condition.wait(timeout=0.3)
 
-        if _stop_all.is_set() or (stop_event and stop_event.is_set()):
+        if (sess_stop and sess_stop.is_set()) or (stop_event and stop_event.is_set()):
             return False
 
         _active_workers += 1
@@ -107,7 +161,7 @@ def _release_worker_slot() -> None:
         _concurrency_condition.notify_all()
 
 
-def _new_account(code: str, mode: str, detail: str) -> dict:
+def _new_account(code: str, mode: str, detail: str, session_stop: threading.Event | None = None) -> dict:
     return {
         "id": f"{code}_{time.time_ns() // 1_000_000}",
         "code": code,
@@ -121,6 +175,7 @@ def _new_account(code: str, mode: str, detail: str) -> dict:
         "progress": {"done": 0, "total": 0, "pct": 0, "title": ""},
         "lines": [],
         "_stop_event": threading.Event(),
+        "_session_stop": session_stop,
         "_thread": None,
     }
 
@@ -545,16 +600,16 @@ def _worker(account, code, password, mode, options):
         _release_worker_slot()
 
 
-def _running_count() -> int:
+def _running_count(session: dict) -> int:
     with _state_lock:
-        return sum(1 for account in _accounts if account["running"])
+        return sum(1 for account in session["accounts"] if account["running"])
 
 
-def _prune_dead_accounts() -> int:
+def _prune_dead_accounts(session: dict) -> int:
     """تسوية الحالات التي انتهى خيطها بينما ما زالت مسجلة كعملية جارية."""
     pruned = 0
     with _state_lock:
-        for account in _accounts:
+        for account in session["accounts"]:
             worker = account.get("_thread")
             if account["running"] and (worker is None or not worker.is_alive()):
                 account["running"] = False
@@ -596,16 +651,16 @@ def _detail_for(job: dict) -> str:
     return " + ".join(job.get("courses") or [])
 
 
-def _start(plan: list[dict], accounts: list[tuple[str, str]]) -> tuple[bool, str]:
-    global _accounts
-    _prune_dead_accounts()
+def _start(session: dict, plan: list[dict], accounts: list[tuple[str, str]]) -> tuple[bool, str]:
+    _prune_dead_accounts(session)
+    sess_accounts = session["accounts"]
 
     with _state_lock:
-        if all(not account["running"] for account in _accounts):
-            _accounts = []
+        if all(not account["running"] for account in sess_accounts):
+            sess_accounts.clear()
 
     new_total = len(accounts) * len(plan)
-    running_total = _running_count()
+    running_total = _running_count(session)
     if running_total + new_total > MAX_ACCOUNTS:
         message = (
             f"الحد الأقصى للعمليات في الانتظار والتشغيل هو {MAX_ACCOUNTS} "
@@ -613,7 +668,7 @@ def _start(plan: list[dict], accounts: list[tuple[str, str]]) -> tuple[bool, str
         )
         return False, message
 
-    _stop_all.clear()
+    session["stop_all"].clear()
     added = 0
     for code, password in accounts:
         for job in plan:
@@ -622,14 +677,14 @@ def _start(plan: list[dict], accounts: list[tuple[str, str]]) -> tuple[bool, str
                     account["code"] == code
                     and account["mode"] == job["mode"]
                     and account["running"]
-                    for account in _accounts
+                    for account in sess_accounts
                 )
             if already_active:
                 continue
 
-            account = _new_account(code, job["mode"], _detail_for(job))
+            account = _new_account(code, job["mode"], _detail_for(job), session["stop_all"])
             with _state_lock:
-                _accounts.append(account)
+                sess_accounts.append(account)
 
             options = {
                 "subject": job.get("subject"),
@@ -674,6 +729,22 @@ def make_handler():
         def log_message(self, _format, *_args):
             return None
 
+        def _ensure_session(self) -> dict:
+            if not hasattr(self, "_session"):
+                sess, is_new = _get_session(self.headers.get("Cookie"))
+                self._session = sess
+                self._new_cookie = sess["id"] if is_new else None
+            return self._session
+
+        def _send_session_cookie(self) -> None:
+            sid = getattr(self, "_new_cookie", None)
+            if sid:
+                self.send_header(
+                    "Set-Cookie",
+                    f"{SESSION_COOKIE}={sid}; Path=/; HttpOnly; SameSite=Lax",
+                )
+                self._new_cookie = None
+
         def _json(self, status_code: int, payload: dict) -> None:
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             self.send_response(status_code)
@@ -681,6 +752,7 @@ def make_handler():
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
+            self._send_session_cookie()
             self.end_headers()
             try:
                 self.wfile.write(body)
@@ -705,6 +777,7 @@ def make_handler():
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(content)))
             self.send_header("X-Content-Type-Options", "nosniff")
+            self._send_session_cookie()
             if filename == "index.html":
                 self.send_header("Cache-Control", "no-cache")
             else:
@@ -717,7 +790,8 @@ def make_handler():
             return True
 
         @staticmethod
-        def _status_payload() -> dict:
+        def _status_payload(session: dict) -> dict:
+            sess_accounts = session["accounts"]
             with _state_lock:
                 account_rows = [
                     {
@@ -733,9 +807,9 @@ def make_handler():
                         "progress": dict(account["progress"]),
                         "lines": list(account["lines"]),
                     }
-                    for account in _accounts
+                    for account in sess_accounts
                 ]
-                running_total = sum(1 for account in _accounts if account["running"])
+                running_total = sum(1 for account in sess_accounts if account["running"])
 
             with _concurrency_condition:
                 concurrency = _current_concurrency
@@ -775,6 +849,7 @@ def make_handler():
         def do_GET(self):
             path = urlsplit(self.path).path
             try:
+                session = self._ensure_session()
                 if path in ("/", "/index.html"):
                     if not self._serve_file("index.html", "text/html; charset=utf-8"):
                         self._error(500, "ملف الواجهة index.html غير موجود.", "server")
@@ -785,7 +860,7 @@ def make_handler():
                     return
 
                 if path == "/api/status":
-                    self._json(200, self._status_payload())
+                    self._json(200, self._status_payload(session))
                     return
 
                 self._error(404, "المسار المطلوب غير موجود.", "platform")
@@ -793,7 +868,7 @@ def make_handler():
                 _ORIGINAL_STDOUT.write(f"[server] GET {path}: {exc}\n")
                 self._error(500, "حدث خطأ غير متوقع في الخادم.", "server")
 
-        def _handle_start(self, data: dict) -> None:
+        def _handle_start(self, session: dict, data: dict) -> None:
             mode = str(data.get("mode") or "").strip()
             if mode not in SUPPORTED_MODES:
                 self._error(400, "اختر نوع الحل من الخيارات المتاحة في الواجهة.")
@@ -858,7 +933,7 @@ def make_handler():
             if "concurrency" in data:
                 _set_concurrency(data["concurrency"])
 
-            success, message = _start(plan, accounts)
+            success, message = _start(session, plan, accounts)
             self._json(
                 200 if success else 409,
                 {"ok": success, "message": message, "error_type": "warning"},
@@ -867,6 +942,7 @@ def make_handler():
         def do_POST(self):
             path = urlsplit(self.path).path
             try:
+                session = self._ensure_session()
                 if path == "/api/start":
                     try:
                         data = self._read_json()
@@ -876,7 +952,7 @@ def make_handler():
                     except ValueError as exc:
                         self._error(400, str(exc), "warning")
                         return
-                    self._handle_start(data)
+                    self._handle_start(session, data)
                     return
 
                 if path == "/api/concurrency":
@@ -895,11 +971,12 @@ def make_handler():
                     except (ValueError, OverflowError):
                         data = {}
 
+                    sess_accounts = session["accounts"]
                     code_to_stop = str(data.get("code") or "").strip()
                     if code_to_stop:
                         found = False
                         with _state_lock:
-                            for account in _accounts:
+                            for account in sess_accounts:
                                 if account["code"] == code_to_stop and account["running"]:
                                     account["_stop_event"].set()
                                     account["phase"] = "جاري الإيقاف..."
@@ -912,9 +989,9 @@ def make_handler():
                         self._json(200, {"ok": True, "message": message})
                         return
 
-                    _stop_all.set()
+                    session["stop_all"].set()
                     with _state_lock:
-                        for account in _accounts:
+                        for account in sess_accounts:
                             if account["running"]:
                                 account["_stop_event"].set()
                     with _concurrency_condition:
@@ -926,9 +1003,10 @@ def make_handler():
                     return
 
                 if path == "/api/clear_finished":
+                    sess_accounts = session["accounts"]
                     with _state_lock:
-                        _accounts[:] = [
-                            account for account in _accounts if account["running"]
+                        sess_accounts[:] = [
+                            account for account in sess_accounts if account["running"]
                         ]
                     self._json(
                         200,
