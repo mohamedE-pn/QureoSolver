@@ -410,23 +410,31 @@ class Solver:
             "--disable-blink-features=AutomationControlled",
             "--no-sandbox",
             "--disable-infobars",
+            "--disable-dev-shm-usage",
+            "--disable-gpu",
         ]
-        # وضع السرعة لا يشغّل Playwright أصلًا — لازم نبدأه هنا قبل التحويل للمتصفح.
+        # ابدأ Playwright داخل خيط الحساب نفسه. على Railway نستخدم Chromium
+        # المضمّن فقط؛ قنوات Chrome وEdge غير مثبتة وقد تُغلق جلسة التشغيل.
         if self.playwright is None:
             self.playwright = sync_playwright().start()
         last_err = None
-        for channel, label in (("chrome", "Chrome"), ("msedge", "Edge"), (None, "Chromium المدمج")):
+        candidates = (
+            [(None, "Chromium المدمج")]
+            if sys.platform.startswith("linux")
+            else [("chrome", "Chrome"), ("msedge", "Edge"), (None, "Chromium المدمج")]
+        )
+        for channel, label in candidates:
             try:
-                if channel:
-                    self.browser = self.playwright.chromium.launch(
-                        channel=channel, headless=True, args=args
-                    )
-                else:
-                    self.browser = self.playwright.chromium.launch(headless=True, args=args)
+                self.browser = self.playwright.chromium.launch(
+                    **({"channel": channel} if channel else {}),
+                    headless=True,
+                    args=args,
+                )
                 self.log(f"تم تشغيل المتصفح ({label}).", "info")
                 break
             except Exception as e:
                 last_err = e
+                self.browser = None
         if self.browser is None:
             raise RuntimeError(f"تعذر تشغيل المتصفح: {last_err}")
         self.context = self.browser.new_context(
