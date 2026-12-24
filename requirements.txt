@@ -1,3 +1,1 @@
-Flask>=3.0,<4
-requests>=2.31,<3
-playwright>=1.50,<2
+playwright
